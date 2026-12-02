@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "project-buddy"
+version = "0.1.0"
+description = "Local-first notes and live meeting analyzer"
+requires-python = ">=3.10"
+dependencies = [
+  "pydantic>=2.6",
+  "pydantic-settings>=2.2",
+  "openai>=1.40",
+  "psutil>=5.9",
+  "faster-whisper>=1.0",
+]
+
+[project.optional-dependencies]
+audio = ["PyAudioWPatch>=0.2.12; sys_platform == 'win32'"]
+docs = ["pymupdf>=1.24", "python-docx>=1.1"]
+pdf = ["fpdf2>=2.7"]
+analysis = ["rapidfuzz>=3.6"]
+web = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "jinja2>=3.1", "python-multipart>=0.0.9"]
+dev = ["pytest>=8", "import-linter>=2.0"]
+
+[project.scripts]
+buddy = "buddy.interfaces.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.importlinter]
+root_package = "buddy"
+
+[[tool.importlinter.contracts]]
+name = "core depends on nothing else in buddy"
+type = "forbidden"
+source_modules = ["buddy.core"]
+forbidden_modules = ["buddy.adapters", "buddy.ingestion", "buddy.analysis", "buddy.export", "buddy.services", "buddy.interfaces"]
+
+[[tool.importlinter.contracts]]
+name = "domain modules never import adapters, services or interfaces"
+type = "forbidden"
+source_modules = ["buddy.ingestion", "buddy.analysis", "buddy.export"]
+forbidden_modules = ["buddy.adapters", "buddy.services", "buddy.interfaces"]
+
+[[tool.importlinter.contracts]]
+name = "adapters never import domain modules, services or interfaces"
+type = "forbidden"
+source_modules = ["buddy.adapters"]
+forbidden_modules = ["buddy.ingestion", "buddy.analysis", "buddy.export", "buddy.services", "buddy.interfaces"]
+
+[[tool.importlinter.contracts]]
+name = "services never import interfaces"
+type = "forbidden"
+source_modules = ["buddy.services"]
+forbidden_modules = ["buddy.interfaces"]
