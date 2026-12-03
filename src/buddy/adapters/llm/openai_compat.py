@@ -7,6 +7,12 @@ from buddy.core.cancel import CancelToken
 from buddy.core.errors import BuddyError, ProviderError
 from buddy.core.ports import LLMReply
 
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def _is_local(base_url: str) -> bool:
+    return urlparse(base_url).hostname in _LOCAL_HOSTS
+
 
 class OpenAICompatLLM:
     """One client for Ollama, Groq, Gemini and OpenAI: they differ only by config."""
@@ -16,7 +22,12 @@ class OpenAICompatLLM:
 
         self._base_url = base_url.rstrip("/")
         self._model = model
-        self._client = OpenAI(base_url=self._base_url, api_key=api_key, timeout=timeout_s, max_retries=0)
+        # Cloud endpoints return intermittent 503/429: let the SDK retry with backoff
+        # (it honours Retry-After). Local Ollama never gets retries.
+        retries = 0 if _is_local(self._base_url) else 3
+        self._client = OpenAI(
+            base_url=self._base_url, api_key=api_key, timeout=timeout_s, max_retries=retries
+        )
 
     def complete(
         self,
@@ -72,8 +83,7 @@ class OpenAICompatLLM:
 
     def unload(self) -> None:
         """Ask a LOCAL Ollama server to drop the model from RAM. No-op for cloud URLs."""
-        host = urlparse(self._base_url).hostname
-        if host not in ("localhost", "127.0.0.1"):
+        if not _is_local(self._base_url):
             return
         root = self._base_url[: -len("/v1")] if self._base_url.endswith("/v1") else self._base_url
         try:

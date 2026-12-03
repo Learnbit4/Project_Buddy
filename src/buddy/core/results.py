@@ -17,3 +17,4 @@ class AnalysisResult(BaseModel):
     key_takeaways: list[str] = Field(default_factory=list)
     action_items: list[ActionItem] = Field(default_factory=list)
     open_questions_or_risks: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)  # degraded chunks, skipped chunks, fallbacks

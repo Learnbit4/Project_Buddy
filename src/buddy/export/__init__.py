@@ -1,1 +1,1 @@
-"""Placeholder; implemented in a later step."""
+"""Export: renders reports. Returns bytes; never touches the filesystem."""

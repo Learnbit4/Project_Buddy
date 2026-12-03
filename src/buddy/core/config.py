@@ -21,6 +21,14 @@ class Settings(BaseSettings):
     llm_model: str = "buddy-qwen3b"
     llm_timeout_s: float = 1800.0
 
+    # Analysis (map-reduce)
+    analysis_chunk_tokens: int = 2200
+    analysis_overlap_tokens: int = 200
+
+    # Live capture
+    vad_silence_ms: int = 600  # silence that ends a spoken segment
+    max_segment_s: float = 15.0  # hard cap on one segment sent to STT
+
     # Storage and audio
     data_dir: Path = Path("data")
     loopback_device_id: int | None = None

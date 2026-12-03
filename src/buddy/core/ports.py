@@ -21,6 +21,16 @@ class AudioChunk:
 
 
 @dataclass(frozen=True)
+class AudioDevice:
+    index: int
+    name: str
+    kind: Literal["loopback", "input"]  # loopback = what the speakers play (the remote side)
+    channels: int
+    sample_rate: int
+    is_default: bool = False
+
+
+@dataclass(frozen=True)
 class LLMReply:
     text: str
     prompt_tokens: int | None = None

@@ -1,1 +1,1 @@
-"""Placeholder; implemented in a later step."""
+"""Analysis: clean -> chunk -> map (LLM) -> merge (code) -> reduce (LLM) -> verify (code). Synchronous."""

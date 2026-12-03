@@ -1,1 +1,1 @@
-"""Audio capture adapters (WASAPI), implemented in the live-capture step."""
+"""Audio capture adapters (WASAPI loopback + mic)."""

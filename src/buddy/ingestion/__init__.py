@@ -1,1 +1,1 @@
-"""Placeholder; implemented in a later step."""
+"""Ingestion: turns source files (documents now, live audio later) into a Session."""

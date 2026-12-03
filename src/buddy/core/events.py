@@ -32,3 +32,4 @@ class Failed:
 
 SessionEvent = Union[SegmentAdded, Progress, Done, Failed]
 EventCallback = Callable[[SessionEvent], None]
+ProgressCallback = Callable[[Progress], None]
