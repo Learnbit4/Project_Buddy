@@ -17,16 +17,19 @@ def _is_local(base_url: str) -> bool:
 class OpenAICompatLLM:
     """One client for Ollama, Groq, Gemini and OpenAI: they differ only by config."""
 
-    def __init__(self, base_url: str, api_key: str, model: str, timeout_s: float = 1800.0):
+    def __init__(self, base_url: str, api_key: str, model: str, timeout_s: float | None = None):
         from openai import OpenAI  # lazy
 
         self._base_url = base_url.rstrip("/")
         self._model = model
         # Cloud endpoints return intermittent 503/429: let the SDK retry with backoff
         # (it honours Retry-After). Local Ollama never gets retries.
-        retries = 0 if _is_local(self._base_url) else 3
+        local = _is_local(self._base_url)
+        retries = 0 if local else 3
+        # A slow local 3B model may need many minutes; a cloud call that is silent for 2 minutes is stuck.
+        timeout = timeout_s if timeout_s is not None else (1800.0 if local else 120.0)
         self._client = OpenAI(
-            base_url=self._base_url, api_key=api_key, timeout=timeout_s, max_retries=retries
+            base_url=self._base_url, api_key=api_key, timeout=timeout, max_retries=retries
         )
 
     def complete(

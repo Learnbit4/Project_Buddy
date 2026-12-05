@@ -126,3 +126,21 @@ def test_cli_listen_writes_transcript_and_stops_on_ctrl_c(tmp_path, monkeypatch,
     assert "Remote: words from remote" in out and "Transcript:" in out
     sessions = list((tmp_path / "data" / "sessions").iterdir())
     assert len(sessions) == 1 and (sessions[0] / "transcript.jsonl").read_text(encoding="utf-8").count("\n") == 1
+
+
+def test_cli_shows_elapsed_seconds_during_a_slow_step(tmp_path, capsys):
+    import time
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from buddy.core.events import Progress
+
+    def job(show, token):
+        show(Progress("map", 1, 4, "00:01:00 to 00:02:00"))
+        time.sleep(2.3)  # a slow Gemini call
+        return SimpleNamespace(report_path=Path(tmp_path / "r.pdf"), result=AnalysisResult(executive_summary="s"))
+
+    (tmp_path / "r.pdf").write_bytes(b"%PDF-")
+    assert cli._run_job(job, None) == 0
+    out = capsys.readouterr().out
+    assert "Analyzing 1/4" in out and "(1s)" in out and "(2s)" in out

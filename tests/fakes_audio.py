@@ -59,7 +59,8 @@ class FakeSTT:
     def submit(self, seq, stream, t_start, pcm):
         self.jobs.append((seq, stream, t_start))
         if not self._hold:
-            self._out.put(("done", seq, stream, t_start, [(0.0, len(pcm) / 32000, f"words from {stream} {seq}")]))
+            self._out.put(("done", seq, stream, t_start, [(0.0, len(pcm) / 32000, f"words from {stream} {seq}")],
+                           len(pcm) / 32000 * 0.5, len(pcm) / 32000))  # pretend RTF 0.5
 
     def get(self, timeout=0.5):
         try:
@@ -107,3 +108,31 @@ def wait_for(cond, timeout=5.0):
 
 class StopEvent(threading.Event):
     pass
+
+
+class ClockAudio:
+    """Wall-clock fake for the A/B bleed check: remote audio starts at `play_after` seconds.
+    With bleed=True the mic then also gets louder (the headphones leak into it)."""
+
+    def __init__(self, play_after: float, bleed: bool):
+        self.play_after, self.bleed = play_after, bleed
+        self._pending: list[AudioChunk] = []
+        self.t0 = 0.0
+
+    def start(self):
+        self.t0 = time.monotonic()
+
+    def read(self, timeout=1.0):
+        if not self._pending:
+            time.sleep(0.1)
+            t = time.monotonic() - self.t0 - 0.1
+            playing = t >= self.play_after
+            remote = noise(0.1, 0.1) if playing else silence(0.1)
+            mic = np.frombuffer(noise(0.1, 0.003), dtype=np.int16).astype(np.int32)
+            if playing and self.bleed:
+                mic = mic + np.frombuffer(noise(0.1, 0.03), dtype=np.int16)
+            self._pending = [AudioChunk("remote", remote, t), AudioChunk("you", mic.astype(np.int16).tobytes(), t)]  # type: ignore[arg-type]
+        return self._pending.pop(0)
+
+    def stop(self):
+        pass

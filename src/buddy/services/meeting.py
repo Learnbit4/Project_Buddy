@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from buddy.adapters.audio.convert import rms_db
-from buddy.adapters.registry import build_audio
+from buddy.adapters.registry import build_audio, check_stt_config
 from buddy.core.cancel import CancelToken
 from buddy.core.config import Settings
 from buddy.core.errors import AudioError, BuddyError, Cancelled, SessionBusy
@@ -39,6 +39,8 @@ class MeetingStats:
     you_db: float
     stt_ready: bool
     errors: int
+    lag_s: float = 0.0  # seconds of captured speech still waiting for the transcriber
+    stt_rtf: float | None = None  # transcribe time / audio time so far (<1 keeps up, >1 falls behind)
 
 
 class MeetingSession:
@@ -69,6 +71,9 @@ class MeetingSession:
         self._state = "idle"
         self._segments = 0
         self._pending = 0
+        self._pending_audio: dict[int, float] = {}
+        self._stt_s = 0.0
+        self._audio_s = 0.0
         self._seq = 0
         self._levels = {"remote": -90.0, "you": -90.0}
         self._ready = False
@@ -96,7 +101,9 @@ class MeetingSession:
         with self._lock:
             elapsed = (time.monotonic() - self._t0) if self._state in ("recording", "stopping") else self._duration
             return MeetingStats(self._state, elapsed, self._segments, self._pending,
-                                self._levels["remote"], self._levels["you"], self._ready, self._errors)
+                                self._levels["remote"], self._levels["you"], self._ready, self._errors,
+                                sum(self._pending_audio.values()),
+                                self._stt_s / self._audio_s if self._audio_s else None)
 
     def start(self) -> str:
         global _active
@@ -105,11 +112,15 @@ class MeetingSession:
                 raise SessionBusy("A meeting session is already active.")
             _active = self
         try:
+            if self._stt is None:
+                check_stt_config(self._cfg)
             self._audio = self._audio or build_audio(self._cfg)
             self._stt = self._stt or SubprocessSTT(SubprocessSTT.fields_from(self._cfg))
             self._store.create(self._session, status="recording")
             self._writer = TranscriptWriter(self._store.transcript_path(self.session_id))
             self._segmenters = {s: VadSegmenter(VadConfig(silence_ms=self._cfg.vad_silence_ms,
+                                                          min_segment_s=self._cfg.min_segment_s,
+                                                          long_silence_ms=self._cfg.vad_long_silence_ms,
                                                           max_segment_s=self._cfg.max_segment_s))
                                 for s in ("remote", "you")}
             self._last_arrival = {"remote": time.monotonic(), "you": time.monotonic()}
@@ -161,6 +172,7 @@ class MeetingSession:
         with self._lock:
             self._seq += 1
             self._pending += 1
+            self._pending_audio[self._seq] = len(seg.pcm) / 32000
             seq = self._seq
         self._stt.submit(seq, stream, seg.t_start, seg.pcm)
 
@@ -211,12 +223,17 @@ class MeetingSession:
             elif kind == "error":
                 with self._lock:
                     self._pending -= 1
+                    self._pending_audio.pop(msg[1], None)
                     self._errors += 1
                 self._emit(Progress("stt", 0, 0, f"segment at {format_timestamp(msg[3])} failed: {msg[4]}"))
             elif kind == "done":
-                _, _seq, stream, t_start, utts = msg
+                _, seq, stream, t_start, utts, *timing = msg
                 with self._lock:
                     self._pending -= 1
+                    self._pending_audio.pop(seq, None)
+                    if timing:
+                        self._stt_s += timing[0]
+                        self._audio_s += timing[1]
                 for start, _end, text in utts:
                     text = text.strip()
                     if not re.search(r"\w", text):
@@ -248,7 +265,9 @@ class MeetingSession:
                 error, status = f"transcript write failed: {self._writer.error!r}", "failed"
         try:
             self._store.update_meta(self.session_id, status=status, error=error, segments=self._segments,
-                                    duration_s=round(self._duration, 1), dropped_segments=dropped)
+                                    duration_s=round(self._duration, 1), dropped_segments=dropped,
+                                    audio_s=round(self._audio_s, 1), stt_s=round(self._stt_s, 1),
+                                    stt_rtf=round(self._stt_s / self._audio_s, 2) if self._audio_s else None)
         except Exception:  # noqa: BLE001 - e.g. start() failed before the session dir existed
             pass
         self._state = status

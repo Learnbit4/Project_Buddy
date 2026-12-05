@@ -7,6 +7,9 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from buddy.core.errors import AnalysisError
 from buddy.core.results import AnalysisResult
 from buddy.core.schema import Segment, Session
 
@@ -80,6 +83,42 @@ class SessionStore:
             },
         )
         return d
+
+    def read_meta(self, session_id: str) -> dict:
+        path = self.session_dir(session_id) / "meta.json"
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise AnalysisError(f"Session {session_id} not found or unreadable ({path}).") from exc
+
+    def read_session(self, session_id: str) -> Session:
+        """Rebuild a Session from meta.json + transcript.jsonl. A half-written last line (crash) is skipped."""
+        meta = self.read_meta(session_id)
+        segments: list[Segment] = []
+        path = self.transcript_path(session_id)
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    segments.append(Segment.model_validate_json(line))
+                except ValidationError:
+                    continue
+        return Session(session_id=meta["session_id"], source_type=meta["source_type"], title=meta["title"],
+                       created_at=meta["created_at"], segments=segments)
+
+    def list_meta(self) -> list[dict]:
+        """All sessions, newest first. Unreadable folders are skipped."""
+        metas: list[dict] = []
+        if self._root.is_dir():
+            for d in self._root.iterdir():
+                try:
+                    meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+                    meta["has_report"] = (d / "report.pdf").exists()
+                    metas.append(meta)
+                except (OSError, ValueError):
+                    continue
+        return sorted(metas, key=lambda m: m.get("created_at", ""), reverse=True)
 
     def update_meta(self, session_id: str, **fields) -> None:
         path = self.session_dir(session_id) / "meta.json"

@@ -22,7 +22,8 @@ _SCHEMA_MAP = """{
 
 _SCHEMA_REDUCE = """{
   "executive_summary": "one paragraph of 4-8 sentences",
-  "key_takeaways": ["the 5-8 most important points, most important first"]
+  "key_takeaways": ["the 5-8 most important points, most important first"],
+  "open_questions_or_risks": ["at most 6 questions, risks or blockers that are still unresolved; merge repeats; skip routine observations"]
 }"""
 
 
@@ -52,11 +53,20 @@ Rules:
 - "quote" must be copied exactly from the text and be at most 200 characters. If you cannot quote it, leave the item out.
 - "owner" must be a person's name that appears in the text; otherwise null.
 - Part of the start of this chunk may repeat the end of the previous chunk; that is expected.
+- Write the summary and takeaways as if describing the whole text. Never use the words "chunk", "excerpt" or "this part".
 - Use [] for empty lists."""
 
 
-def map_user(title: str, index: int, total: int, text: str) -> str:
-    return f"Title: {title}\nChunk {index} of {total}\n\n{text}\n"
+def map_user(title: str, index: int, total: int, text: str, known_tasks: list[str] | None = None) -> str:
+    known = ""
+    if known_tasks:
+        listed = "\n".join(f"- {t}" for t in known_tasks)
+        known = (
+            "Tasks already extracted from earlier parts. Do NOT extract them again, even if this text repeats, "
+            "recaps or confirms them. Extract only tasks that are clearly different (another action, or the same "
+            f"action for another person):\n{listed}\n\n"
+        )
+    return f"Title: {title}\nChunk {index} of {total}\n\n{known}{text}\n"
 
 
 def retry_hint(error: str) -> str:
@@ -72,14 +82,16 @@ Use ONLY the text given. No JSON, no headings."""
 def condense_system(source_type: str) -> str:
     return f"""{TASK_CONDENSE}
 These are notes on consecutive parts of a {_noun(source_type)}. Merge them into one shorter set of notes.
-Use ONLY the notes. Do not add action items. Reply with ONE JSON object and nothing else:
+Use ONLY the notes. Lines starting with "?" are open questions or risks noted in that part. Do not add action items.
+Reply with ONE JSON object and nothing else:
 {_SCHEMA_REDUCE.replace("one paragraph of 4-8 sentences", "3-5 sentences")}"""
 
 
 def reduce_system(source_type: str) -> str:
     return f"""{TASK_REDUCE}
 These are notes on the consecutive parts of a {_noun(source_type)}. Write the executive summary and the top takeaways.
-Use ONLY the notes. Do not invent facts. Do not list action items; they are handled separately.
+Use ONLY the notes. Lines starting with "?" are open questions or risks noted in that part.
+Do not invent facts. Do not list action items; they are handled separately.
 Reply with ONE JSON object and nothing else:
 {_SCHEMA_REDUCE}"""
 

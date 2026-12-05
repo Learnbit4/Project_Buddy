@@ -7,6 +7,7 @@ from rapidfuzz import fuzz
 from buddy.core.results import ActionItem
 from buddy.core.schema import Segment, Session
 
+FIRST_PERSON = re.compile(r"\b(i'll|i\u2019ll|i will|i'm going to|i am going to|i can|i'd|let me)\b", re.IGNORECASE)
 MIN_QUOTE_CHARS = 12
 FUZZY_THRESHOLD = 90.0
 
@@ -51,12 +52,17 @@ def verify_items(items: list[ActionItem], session: Session) -> list[ActionItem]:
     Unmatched or too-short quotes stay unverified (flagged in the PDF), never dropped.
     """
     segs = [(s, _norm(s.text)) for s in session.segments]
+    live = session.source_type == "live_meeting"
     out: list[ActionItem] = []
     for item in items:
         quote = _norm(item.quote or "")
         seg = _find(quote, segs, item.timestamp) if len(quote) >= MIN_QUOTE_CHARS else None
         if seg is not None:
-            out.append(item.model_copy(update={"verified": True, "timestamp": seg.timestamp}))
+            update: dict = {"verified": True, "timestamp": seg.timestamp}
+            # The model is inconsistent about "You". If You said "I'll ...", the task is yours: decide in code.
+            if live and not item.owner and seg.speaker_or_section == "You" and FIRST_PERSON.search(item.quote or ""):
+                update["owner"] = "You"
+            out.append(item.model_copy(update=update))
         else:
             out.append(item.model_copy(update={"verified": False}))
     return out

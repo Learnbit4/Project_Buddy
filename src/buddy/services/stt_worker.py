@@ -3,9 +3,25 @@ from __future__ import annotations
 import importlib
 import multiprocessing as mp
 import queue
+import signal
+import sys
+import time
 from typing import Any
 
-_STT_FIELDS = ("stt_provider", "stt_model", "stt_compute_type", "stt_cpu_threads")
+_STT_FIELDS = ("stt_provider", "stt_model", "stt_compute_type", "stt_cpu_threads", "stt_low_priority",
+               "stt_api_key", "stt_base_url", "stt_cloud_model", "stt_language", "stt_allowed_languages")
+
+
+def _ignore_interrupts() -> None:
+    """Ctrl-C goes to every process on the console. Only the parent decides when to stop."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(None, True)  # ignore CTRL_C_EVENT for this process
+        except Exception:  # noqa: BLE001 - best effort
+            pass
 
 
 def _lower_priority() -> None:
@@ -31,7 +47,9 @@ def _build_engine(fields: dict[str, Any], engine_spec: str | None):
 
 def worker_main(fields: dict[str, Any], engine_spec: str | None, in_q, out_q) -> None:
     """Child process: load the model once, transcribe jobs until the None sentinel, then exit."""
-    _lower_priority()
+    _ignore_interrupts()
+    if fields.get("stt_low_priority", True):
+        _lower_priority()
     try:
         engine = _build_engine(fields, engine_spec)
     except Exception as exc:  # noqa: BLE001
@@ -41,8 +59,11 @@ def worker_main(fields: dict[str, Any], engine_spec: str | None, in_q, out_q) ->
     while (job := in_q.get()) is not None:
         seq, stream, t_start, pcm = job
         try:
+            t0 = time.perf_counter()
             utts = engine.transcribe(pcm)
-            out_q.put(("done", seq, stream, t_start, [(u.start, u.end, u.text) for u in utts]))
+            elapsed = time.perf_counter() - t0
+            out_q.put(("done", seq, stream, t_start, [(u.start, u.end, u.text) for u in utts],
+                       elapsed, len(pcm) / 32000))
         except Exception as exc:  # noqa: BLE001
             out_q.put(("error", seq, stream, t_start, repr(exc)))
     try:

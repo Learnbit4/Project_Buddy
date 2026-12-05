@@ -7,8 +7,9 @@ from buddy.analysis import prompts
 from buddy.analysis.chunker import chunk_session, estimate_tokens
 from buddy.analysis.cleaner import clean_session
 from buddy.analysis.map_reduce import analyze
-from buddy.analysis.merge import merge_action_items, timestamp_key
+from buddy.analysis.merge import merge_action_items, sort_by_timestamp, timestamp_key
 from buddy.analysis.models import ChunkResult
+from buddy.analysis.quality import loop_share, transcript_warnings
 from buddy.analysis.verify import owner_supported, verify_items
 from buddy.core.cancel import CancelToken
 from buddy.core.errors import Cancelled, ProviderError
@@ -32,7 +33,7 @@ def test_cleaner_live_merges_and_strips_fillers():
     ])
     c = clean_session(s)
     assert [x.speaker_or_section for x in c.segments] == ["Remote", "You"]
-    assert c.segments[0].text == "so we ship Monday. the budget is fine"
+    assert c.segments[0].text == "So we ship Monday. The budget is fine"
     assert c.segments[0].timestamp == "00:00:01"
 
 
@@ -83,7 +84,7 @@ def test_merge_dedupes_sorts_and_keeps_distinct_owners():
     b = ActionItem(task="send report to the client.", owner="Dana", quote="send report to client", timestamp="Page 3")
     c = ActionItem(task="Send the report to the client", owner="Omar", timestamp="Page 3")
     d = ActionItem(task="Book the venue", timestamp="Page 1")
-    out = merge_action_items([a, b, c, d])
+    out = sort_by_timestamp(merge_action_items([a, b, c, d]))
     assert [i.task for i in out][0] == "Book the venue"
     assert len(out) == 3 and any(i.owner == "Dana" and i.quote for i in out)
 
@@ -210,3 +211,217 @@ def test_prompts_json_schema_mentions_keys():
     s = prompts.map_system("document")
     assert all(k in s for k in ("summary", "takeaways", "action_items", "quote", "open_questions_or_risks"))
     json.loads(prompts._SCHEMA_REDUCE.replace('"one paragraph of 4-8 sentences"', '"x"').replace("[\"the 5-8 most important points, most important first\"]", "[]"))
+
+
+def test_cleaner_does_not_merge_across_long_gaps_or_long_runs():
+    segs = [Segment(timestamp="00:00:00", speaker_or_section="Remote", text="First point."),
+            Segment(timestamp="00:02:00", speaker_or_section="Remote", text="Much later point."),
+            Segment(timestamp="00:02:10", speaker_or_section="Remote", text="x" * 900)]
+    out = clean_session(Session(source_type="live_meeting", title="m", segments=segs)).segments
+    assert [s.timestamp for s in out] == ["00:00:00", "00:02:00", "00:02:10"]
+
+
+def test_map_prompt_forbids_internal_wording_in_summaries():
+    for kind in ("document", "live_meeting"):
+        assert 'Never use the words "chunk"' in prompts.map_system(kind)
+
+
+def test_cleaner_restores_capital_after_removed_filler_only():
+    s = Session(source_type="live_meeting", title="m", segments=[
+        Segment(timestamp="00:00:01", speaker_or_section="Remote", text="Yes, I will send it by Friday. Uh, but legal must review."),
+        Segment(timestamp="00:00:02", speaker_or_section="You", text="we continue from before, e.g. the plan.")])
+    out = clean_session(s).segments
+    assert out[0].text == "Yes, I will send it by Friday. But legal must review."
+    assert out[1].text == "we continue from before, e.g. the plan."  # no filler removed: untouched
+
+
+def test_analysis_records_chunk_count_and_report_shows_it():
+    import pymupdf
+    from buddy.export.pdf_report import render_report
+
+    r1 = analyze(doc(2), FakeLLM())
+    assert r1.chunks == 1
+    rn = analyze(doc(30, text="filler " * 150 + QUOTE + "."), FakeLLM(), target_tokens=600, overlap_tokens=100)
+    assert rn.chunks > 3
+    text = "".join(p.get_text() for p in pymupdf.open(stream=render_report(doc(2), rn, model="gemini-x"), filetype="pdf"))
+    assert f"analyzed in {rn.chunks} chunks with gemini-x" in text
+    assert "analyzed in 1 chunk" in "".join(p.get_text() for p in pymupdf.open(stream=render_report(doc(2), r1), filetype="pdf"))
+
+
+# ---- regression: the 10 rows Gemini produced for the 4-chunk synthetic meeting (real report), expected 5
+REAL_ROWS = [
+    ("send the signed contract to legal", "Dana", "by Friday", "00:00:19"),
+    ("update the budget spreadsheet", "You", "before Wednesday's call", "00:04:04"),
+    ("send the revised headcount numbers to finance", "Priya", "on Monday", "00:01:16"),
+    ("update the budget spreadsheet before Wednesday's call", None, "before Wednesday's call", "00:01:08"),
+    ("email the client about the new March date", "You", "tomorrow morning", "00:02:11"),
+    ("book the venue for the offsite", "Omar", "by the fifteenth", "00:03:05"),
+    ("sends the contract to legal on Friday", "Dana", "Friday", "00:03:54"),
+    ("books the venue by the fifteenth", "Omar", "by the fifteenth", "00:03:54"),
+    ("update the budget spreadsheet and email the client", None, None, "00:04:04"),
+    ("sends the headcount to finance Monday", "Priya", "Monday", "00:04:11"),
+]
+
+
+def test_real_multichunk_output_collapses_to_five_tasks_in_time_order():
+    items = [ActionItem(task=t, owner=o, deadline_or_context=d, timestamp=ts, quote="q" * 20) for t, o, d, ts in REAL_ROWS]
+    out = sort_by_timestamp(merge_action_items(items))
+    assert [(i.timestamp, i.owner) for i in out] == [
+        ("00:00:19", "Dana"), ("00:01:08", "You"), ("00:01:16", "Priya"), ("00:02:11", "You"), ("00:03:05", "Omar")]
+    assert out[1].task.startswith("update the budget spreadsheet")  # owner filled from the later mention
+
+
+def test_similar_tasks_for_different_targets_or_people_are_not_merged():
+    mk = lambda t, o=None, d=None, ts="00:00:01": ActionItem(task=t, owner=o, deadline_or_context=d, timestamp=ts)
+    out = merge_action_items([mk("send the report to Alice", "Dana", "Friday"), mk("send the report to Bob", "Dana", "Friday")])
+    assert len(out) == 2
+    out = merge_action_items([mk("book the venue", "Omar"), mk("book the venue", "Priya")])
+    assert len(out) == 2
+    out = merge_action_items([mk("email the client"), mk("email the vendor")])
+    assert len(out) == 2
+
+
+def test_compound_is_kept_unless_every_half_is_its_own_task():
+    mk = lambda t: ActionItem(task=t, timestamp="00:00:01")
+    kept = merge_action_items([mk("email the client about the delay"), mk("update the budget spreadsheet and email the client")])
+    assert len(kept) == 2  # "update the budget spreadsheet" is not a task of its own, so the compound stays
+    dropped = merge_action_items([mk("email the client about the delay"), mk("update the budget spreadsheet"),
+                                  mk("update the budget spreadsheet and email the client")])
+    assert len(dropped) == 2
+
+
+def test_final_order_follows_verified_timestamps_not_the_models_guesses():
+    # Model says "00:00:01" for both; verify moves the later quote to its real segment. Order must follow that.
+    segs = [Segment(timestamp="00:00:10", speaker_or_section="Remote", text="First we will paint the fence on Monday morning."),
+            Segment(timestamp="00:05:00", speaker_or_section="Remote", text="Later someone must water the garden every evening.")]
+    s = Session(source_type="live_meeting", title="t", segments=segs)
+
+    def h(kind, user, n):
+        if kind == "map":
+            return map_json(action_items=[
+                {"task": "water the garden", "timestamp": "00:00:01", "quote": "someone must water the garden every evening"},
+                {"task": "paint the fence", "timestamp": "00:00:02", "quote": "we will paint the fence on Monday morning"}])
+        return REDUCE_JSON
+    out = analyze(s, FakeLLM(h)).action_items
+    assert [(i.task, i.timestamp) for i in out] == [("paint the fence", "00:00:10"), ("water the garden", "00:05:00")]
+
+
+def test_later_chunks_are_told_which_tasks_were_already_found():
+    llm = FakeLLM()
+    analyze(doc(30, text="filler " * 150 + QUOTE + "."), llm, target_tokens=600, overlap_tokens=100)
+    map_prompts = [u for k, u in llm.calls if k == "map"]
+    assert "Tasks already extracted" not in map_prompts[0]
+    assert "Tasks already extracted" in map_prompts[1] and "Send the signed contract to legal (Dana)" in map_prompts[1]
+
+
+# ---- empty answers, fallback reasons, and "I'll ..." spoken by You
+def test_empty_but_valid_chunk_answer_is_not_a_failure():
+    empty = json.dumps({"summary": "", "takeaways": [], "action_items": [], "open_questions_or_risks": []})
+    calls = {"n": 0}
+
+    def h(kind, user, n):
+        if kind == "map":
+            calls["n"] += 1
+            return map_json() if calls["n"] == 1 else empty  # later chunks: nothing new
+        return REDUCE_JSON
+    llm = FakeLLM(h)
+    r = analyze(doc(30, text="filler " * 150 + QUOTE + "."), llm, target_tokens=600, overlap_tokens=100)
+    assert r.warnings == [] and llm.count("bullets") == 0 and len(r.action_items) == 1
+
+
+def test_all_chunks_empty_gives_a_plain_no_content_result():
+    empty = json.dumps({"summary": "", "takeaways": [], "action_items": [], "open_questions_or_risks": []})
+    r = analyze(doc(2), FakeLLM(lambda k, u, n: empty))
+    assert r.action_items == [] and "No substantive content" in r.executive_summary and r.warnings == []
+
+
+def test_fallback_warning_says_why():
+    llm = FakeLLM(lambda k, u, n: "- one\n- two" if k == "bullets" else "not json at all")
+    r = analyze(doc(1), llm)
+    assert any("no JSON object found" in w for w in r.warnings)
+
+
+def test_object_with_none_of_our_keys_is_still_junk():
+    with pytest.raises(ValueError):
+        ChunkResult.model_validate({"foo": "bar"})
+
+
+def test_you_saying_ill_owns_the_task_but_remote_and_non_commitments_do_not():
+    s = Session(source_type="live_meeting", title="m", segments=[
+        Segment(timestamp="00:00:10", speaker_or_section="You", text="Okay. I'll update the budget spreadsheet before Wednesday."),
+        Segment(timestamp="00:00:20", speaker_or_section="Remote", text="Sure, I'll book the venue by the fifteenth."),
+        Segment(timestamp="00:00:30", speaker_or_section="You", text="Someone should update the pricing page eventually.")])
+    items = [ActionItem(task="update the budget spreadsheet", quote="I'll update the budget spreadsheet before Wednesday"),
+             ActionItem(task="book the venue", quote="I'll book the venue by the fifteenth"),
+             ActionItem(task="update pricing page", quote="Someone should update the pricing page eventually"),
+             ActionItem(task="already owned", owner="Omar", quote="I'll update the budget spreadsheet before Wednesday")]
+    out = verify_items(items, s)
+    assert [i.owner for i in out] == ["You", None, None, "Omar"]
+    doc_s = Session(source_type="document", title="d", segments=[Segment(timestamp="Page 1", speaker_or_section="You", text="I'll do it by Friday for sure.")])
+    assert verify_items([ActionItem(task="do it", quote="I'll do it by Friday for sure")], doc_s)[0].owner is None
+
+
+# ---- transcript quality: the real first Google Meet call (Whisper tiny.en looping on unclear audio)
+REAL_CALL = [
+    ("00:00:04", "Remote", "Let's take a look at the picture. of our business information. We're going to remember the restrictions. We'll be happy to thank you, everybody. Just..."),
+    ("00:00:55", "Remote", "the branch of the line, set it, set it, set it."),
+    ("00:00:55", "You", "Let me just say it. So. What is the name of the man? What is the name of the man? What is the name of the man?"),
+    ("00:01:10", "Remote", "It's a good one. I'm a good one. I'm a good one."),
+    ("00:01:27", "You", "We'll do this."),
+    ("00:01:30", "Remote", "Thanks. and introduce two notes, a condition of working six to the moment. I hope you have a nice one. Yes, by adding six to 10 minutes and it's going to reach me before I take a question."),
+    ("00:02:20", "Remote", "I'll see you next time."),
+]
+
+
+def _live(rows):
+    return Session(source_type="live_meeting", title="call", segments=[Segment(timestamp=t, speaker_or_section=s, text=x) for t, s, x in rows])
+
+
+def test_looping_transcript_gets_a_visible_warning():
+    w = transcript_warnings(_live(REAL_CALL))
+    assert len(w) == 1 and "3 of 7" in w[0] and "unreliable" in w[0]
+    r = analyze(_live(REAL_CALL), FakeLLM())
+    assert r.warnings and "repeated phrases" in r.warnings[0]
+
+
+def test_normal_speech_and_emphasis_do_not_trigger_the_warning():
+    assert loop_share("No, no, no, I really disagree with that plan.") == 0.0  # 3x one word is emphasis
+    assert transcript_warnings(doc(3, source="live_meeting")) == []
+    clean = [("00:00:01", "Remote", "We will ship on Monday and then review the numbers together on Tuesday morning."),
+             ("00:00:09", "You", "Sounds good, I will send the notes after lunch."),
+             ("00:00:15", "Remote", "Great, one more thing about the budget that we discussed last week.")]
+    assert transcript_warnings(_live(clean)) == []
+
+
+def test_one_odd_segment_is_not_enough_and_documents_are_exempt():
+    rows = REAL_CALL[1:2] + [("00:00:%02d" % i, "Remote", "A perfectly ordinary sentence about the project schedule.") for i in range(10, 16)]
+    assert transcript_warnings(_live(rows)) == []
+    d = Session(source_type="document", title="d", segments=[Segment(timestamp="Page 1", speaker_or_section="A", text="n/a n/a n/a n/a n/a n/a n/a n/a")] * 4)
+    assert transcript_warnings(d) == []
+
+
+# ---- open questions: consolidated by the reduce step, capped when it cannot
+def test_reduce_consolidates_open_questions_across_chunks():
+    def h(kind, user, n):
+        if kind == "map":
+            return map_json(open_questions_or_risks=[f"Partner portal still slower than target (mention {n})", f"Unexplained spike number {n}"])
+        return json.dumps({"executive_summary": "S", "key_takeaways": ["T"],
+                           "open_questions_or_risks": ["Is the partner portal slowdown understood?", "Does legal have capacity?"]})
+    llm = FakeLLM(h)
+    r = analyze(doc(30, text="filler " * 150 + QUOTE + "."), llm, target_tokens=600, overlap_tokens=100)
+    assert r.open_questions_or_risks == ["Is the partner portal slowdown understood?", "Does legal have capacity?"]
+    reduce_prompt = next(u for k, u in llm.calls if k == "reduce")
+    assert "\n? " in reduce_prompt  # the chunks' open questions reached the reduce step
+
+
+def test_open_questions_are_capped_when_reduce_does_not_consolidate():
+    n = {"i": 0}
+
+    def h(kind, user, k):
+        if kind == "map":
+            n["i"] += 1
+            qs = [f"Question about topic{n['i']}x{j} alpha{n['i']} beta{j}" for j in range(6)]
+            return map_json(open_questions_or_risks=qs)
+        return REDUCE_JSON  # no open_questions key
+    r = analyze(doc(30, text="filler " * 150), FakeLLM(h), target_tokens=600, overlap_tokens=100)
+    assert 0 < len(r.open_questions_or_risks) <= 8

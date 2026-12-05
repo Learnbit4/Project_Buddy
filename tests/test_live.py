@@ -5,7 +5,7 @@ import types
 
 import numpy as np
 import pytest
-from fakes_audio import (FakeAudio, FakeSTT, chunked, noise, silence, wait_for)
+from fakes_audio import ClockAudio, FakeAudio, FakeSTT, chunked, noise, silence, wait_for
 
 from buddy.adapters.audio.convert import rms_db, to_mono_16k
 from buddy.core.cancel import CancelToken
@@ -13,7 +13,8 @@ from buddy.core.config import Settings
 from buddy.core.errors import AudioError, Cancelled, SessionBusy
 from buddy.core.events import SegmentAdded
 from buddy.ingestion.live.bleed import analyze_bleed, assemble_timeline
-from buddy.ingestion.live.segmenter import VadSegmenter
+from buddy.services import stt_worker
+from buddy.ingestion.live.segmenter import VadConfig, VadSegmenter
 from buddy.services.meeting import MeetingSession, format_timestamp
 from buddy.services.stt_worker import SubprocessSTT
 
@@ -39,8 +40,8 @@ def test_to_mono_16k_44100_and_passthrough():
 
 
 # ---- segmenter
-def run_vad(sig: bytes, step_s=0.1, t0=0.0):
-    seg, out = VadSegmenter(), []
+def run_vad(sig: bytes, step_s=0.1, t0=0.0, cfg=None):
+    seg, out = VadSegmenter(cfg or VadConfig(min_segment_s=0.0)), []
     step = int(step_s * SR) * 2
     for i in range(0, len(sig), step):
         out += seg.feed(sig[i : i + step], t0 + i / 2 / SR)
@@ -59,13 +60,13 @@ def test_segmenter_drops_blips_and_caps_length_at_a_dip():
     _, out = run_vad(silence(1) + noise(0.1) + silence(2))
     assert out == []
     dip = noise(13.5) + silence(0.2) + noise(30)  # continuous speech, one tiny pause just before the 15 s cap
-    _, out = run_vad(silence(0.5) + dip + silence(1))
+    _, out = run_vad(silence(0.5) + dip + silence(1), cfg=VadConfig(min_segment_s=0.0, max_segment_s=15.0))
     assert len(out) >= 3 and all(len(s.pcm) / 32000 <= 15.5 for s in out)
     assert abs((out[0].t_start + len(out[0].pcm) / 32000) - 14.2) < 0.5  # first cut lands on the dip
 
 
 def test_segmenter_gap_and_tick_close_open_segments():
-    seg = VadSegmenter()
+    seg = VadSegmenter(VadConfig(min_segment_s=0.0))
     got = seg.feed(noise(1.0), 0.0)
     assert got == [] and seg.in_speech
     assert seg.tick(0.2) == []  # not idle long enough
@@ -80,7 +81,7 @@ def test_bleed_detects_leak_and_clean_mic():
     rng = np.random.default_rng(3)
     env = np.repeat(rng.uniform(0.02, 0.6, 80), 1600)  # 8 s of speech-like bursts
     remote = (rng.normal(0, 1, len(env)) * env * 20000).astype(np.int16)
-    mic_clean = (rng.normal(0, 1, len(env)) * 150).astype(np.int16)
+    mic_clean = (rng.normal(0, 1, len(env)) * 100).astype(np.int16)
     leak = np.roll(remote, 800) // 4 + mic_clean
     assert analyze_bleed(remote, leak).verdict == "bleed"
     assert analyze_bleed(remote, mic_clean).verdict == "ok"
@@ -95,7 +96,7 @@ def test_assemble_timeline_places_chunks_and_leaves_gaps():
 
 # ---- MeetingSession
 def cfg(tmp_path):
-    return Settings(_env_file=None, data_dir=tmp_path / "data")
+    return Settings(_env_file=None, data_dir=tmp_path / "data", min_segment_s=0.0)
 
 
 def scripted_audio():
@@ -271,3 +272,118 @@ def test_wasapi_rejects_non_loopback_id_and_missing_driver(monkeypatch):
     monkeypatch.setitem(sys.modules, "pyaudiowpatch", None)
     with pytest.raises(AudioError, match="PyAudioWPatch"):
         WasapiSource().start()
+
+
+# ---- A/B bleed rule, loud-mic rule, and the phased service
+def test_bleed_ab_level_rise_catches_leak_even_without_envelope_match():
+    rng = np.random.default_rng(5)
+    remote = (rng.normal(0, 1, 8 * SR) * 3000).astype(np.int16)
+    quiet = lambda n: (rng.normal(0, 1, n) * 100).astype(np.int16)  # about -50 dBFS
+    loud_unrelated = (rng.normal(0, 1, 8 * SR) * 2000).astype(np.int16)  # about -24 dBFS, uncorrelated
+    r = analyze_bleed(remote, loud_unrelated, quiet(5 * SR))
+    assert r.verdict == "bleed" and r.rise_db > 20 and r.baseline_db < -45
+    assert analyze_bleed(remote, quiet(8 * SR), quiet(5 * SR)).verdict in ("ok", "possible_bleed")
+
+
+def test_loud_mic_without_baseline_is_not_called_ok():
+    rng = np.random.default_rng(6)
+    remote = (rng.normal(0, 1, 8 * SR) * 3000).astype(np.int16)
+    loud = (rng.normal(0, 1, 8 * SR) * 2500).astype(np.int16)
+    assert analyze_bleed(remote, loud).verdict == "mic_loud"
+
+
+def test_check_bleed_service_runs_both_phases():
+    from buddy.services.audio_check import check_bleed
+
+    kw = dict(baseline_seconds=0.6, ready_seconds=0.2)
+    seen = []
+    leak = check_bleed(Settings(_env_file=None), 1.0, seen.append, audio=ClockAudio(0.8, bleed=True), **kw)
+    assert leak.verdict == "bleed" and leak.rise_db > 10
+    assert len({p.message for p in seen}) == 3  # baseline, ready, play
+    clean = check_bleed(Settings(_env_file=None), 1.0, audio=ClockAudio(0.8, bleed=False), **kw)
+    assert clean.verdict != "bleed" and abs(clean.rise_db) < 3
+
+
+# ---- the child must survive Ctrl-C (Windows sends it to every process on the console)
+def test_worker_ignores_interrupts(monkeypatch):
+    import signal
+
+    calls = []
+    monkeypatch.setattr(stt_worker.signal, "signal", lambda sig, handler: calls.append((sig, handler)))
+    stt_worker._ignore_interrupts()
+    assert (signal.SIGINT, signal.SIG_IGN) in calls
+
+
+def test_worker_fields_include_priority_toggle():
+    cfg = Settings(_env_file=None, stt_low_priority=False)
+    assert SubprocessSTT.fields_from(cfg)["stt_low_priority"] is False
+    assert Settings(_env_file=None).stt_low_priority is True
+
+
+# ---- lag and speed reporting
+def test_meeting_reports_stt_speed_in_stats_and_meta(tmp_path):
+    audio = FakeAudio(chunked("remote", silence(1) + noise(2) + silence(1.2), 0.0))
+    m = MeetingSession(cfg(tmp_path), audio=audio, stt=FakeSTT())
+    sid = m.start()
+    assert wait_for(lambda: m.stats().segments == 1)
+    m.stop()
+    st = m.stats()
+    assert st.lag_s == 0 and abs(st.stt_rtf - 0.5) < 0.01
+    meta = json.loads((tmp_path / "data" / "sessions" / sid / "meta.json").read_text(encoding="utf-8"))
+    assert meta["stt_rtf"] == 0.5 and meta["audio_s"] > 2
+
+
+def test_meeting_lag_counts_queued_speech(tmp_path):
+    audio = FakeAudio(chunked("remote", silence(1) + noise(2) + silence(1.2), 0.0))
+    m = MeetingSession(cfg(tmp_path), audio=audio, stt=FakeSTT(hold=True))
+    m.start()
+    assert wait_for(lambda: m.stats().lag_s > 2.0)
+    tok = CancelToken()
+    tok.cancel()
+    with pytest.raises(Cancelled):
+        m.stop(tok)
+
+
+def test_hot_mic_baseline_is_reported_as_noisy_mic():
+    rng = np.random.default_rng(8)
+    remote = (rng.normal(0, 1, 8 * SR) * 3000).astype(np.int16)
+    hot = lambda n: (rng.normal(0, 1, n) * 900).astype(np.int16)  # about -31 dBFS even with nothing playing
+    r = analyze_bleed(remote, hot(8 * SR), hot(5 * SR))
+    assert r.verdict == "noisy_mic" and r.baseline_db > -35 and "Microphone Boost" in r.message
+
+
+def test_envelope_match_alone_cannot_prove_bleed_when_a_baseline_exists(monkeypatch):
+    from buddy.ingestion.live import bleed
+
+    rng = np.random.default_rng(9)
+    remote = (rng.normal(0, 1, 8 * SR) * 3000).astype(np.int16)
+    quiet = lambda n: (rng.normal(0, 1, n) * 100).astype(np.int16)
+    monkeypatch.setattr(bleed, "_correlation", lambda a, b: 0.9)
+    assert analyze_bleed(remote, quiet(8 * SR), quiet(5 * SR)).verdict == "possible_bleed"
+    assert analyze_bleed(remote, quiet(8 * SR)).verdict == "bleed"  # no baseline: the match is all we have
+
+
+# ---- batching: Whisper pays for a full 30 s window per call, so short pauses must not cut short segments
+def test_short_pauses_are_batched_into_one_long_segment_and_long_pauses_split():
+    talk = noise(3) + silence(0.8) + noise(3) + silence(0.8) + noise(3) + silence(0.8) + noise(3)  # ~12.4 s
+    default = VadConfig()
+    _, batched = run_vad(silence(1) + talk + silence(1), cfg=default)
+    _, eager = run_vad(silence(1) + talk + silence(1), cfg=VadConfig(min_segment_s=0.0))
+    assert len(eager) == 4 and len(batched) == 2  # 4 Whisper calls become 2: one long, one remainder
+    assert len(batched[0].pcm) / 32000 > 10 and len(eager[0].pcm) / 32000 < 4
+    _, split = run_vad(noise(3) + silence(3.0) + noise(3) + silence(3.0), cfg=default)
+    assert len(split) == 2  # a 3 s pause is a real pause: send what we have
+
+
+def test_tick_waits_longer_for_short_segments():
+    seg = VadSegmenter(VadConfig())
+    seg.feed(noise(2.0), 0.0)
+    assert seg.tick(1.0) == [] and len(seg.tick(2.8)) == 1
+    seg2 = VadSegmenter(VadConfig())
+    seg2.feed(noise(11.0), 0.0)  # long enough: the normal short silence closes it
+    assert len(seg2.tick(0.8)) == 1
+
+
+def test_default_settings_batch_speech():
+    c = Settings(_env_file=None)
+    assert c.min_segment_s == 10.0 and c.max_segment_s == 25.0 and c.vad_long_silence_ms == 2500

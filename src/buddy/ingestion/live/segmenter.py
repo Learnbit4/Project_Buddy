@@ -11,10 +11,12 @@ import numpy as np
 class VadConfig:
     sample_rate: int = 16000
     frame_ms: int = 30
-    silence_ms: int = 600  # silence that closes a segment
+    silence_ms: int = 600  # silence that closes a segment once it is at least min_segment_s long
+    min_segment_s: float = 10.0  # shorter segments wait for more speech: Whisper bills a full 30 s window per call
+    long_silence_ms: int = 2500  # a pause this long closes the segment whatever its length
     min_speech_ms: int = 300  # shorter bursts are dropped (clicks, coughs)
     pad_ms: int = 150  # context kept around speech
-    max_segment_s: float = 15.0
+    max_segment_s: float = 25.0
     cut_window_s: float = 3.0  # at the cap, cut at the quietest frame inside this window
     margin_db: float = 10.0  # speech must exceed the noise floor by this much
     min_speech_db: float = -45.0  # absolute floor for the threshold
@@ -42,6 +44,8 @@ class VadSegmenter:
         self._n = cfg.sample_rate * cfg.frame_ms // 1000
         self._frame_s = cfg.frame_ms / 1000
         self._silence_frames = max(1, cfg.silence_ms // cfg.frame_ms)
+        self._long_silence_frames = max(self._silence_frames, cfg.long_silence_ms // cfg.frame_ms)
+        self._min_frames = int(cfg.min_segment_s / self._frame_s)
         self._min_voiced = max(1, cfg.min_speech_ms // cfg.frame_ms)
         self._pad_frames = cfg.pad_ms // cfg.frame_ms
         self._max_frames = int(cfg.max_segment_s / self._frame_s)
@@ -78,9 +82,10 @@ class VadSegmenter:
 
     def tick(self, idle_s: float) -> list[SpeechSegment]:
         """Call when no audio has arrived for idle_s: closes a segment that would otherwise hang open."""
-        if self._in_speech and idle_s >= self.cfg.silence_ms / 1000 + 0.15:
-            return self.flush()
-        return []
+        if not self._in_speech:
+            return []
+        needed = self.cfg.silence_ms if len(self._frames) >= self._min_frames else self.cfg.long_silence_ms
+        return self.flush() if idle_s >= needed / 1000 + 0.15 else []
 
     def flush(self) -> list[SpeechSegment]:
         out = self._close(trim_silence=True) if self._in_speech else []
@@ -108,7 +113,8 @@ class VadSegmenter:
             return []
         self._frames.append((frame, t, voiced))
         self._silence_run = 0 if voiced else self._silence_run + 1
-        if self._silence_run >= self._silence_frames:
+        long_enough = len(self._frames) >= self._min_frames
+        if self._silence_run >= (self._silence_frames if long_enough else self._long_silence_frames):
             out = self._close(trim_silence=True)
             self._in_speech, self._speech_run, self._frames = False, 0, []
             return out

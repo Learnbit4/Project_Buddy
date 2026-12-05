@@ -21,21 +21,38 @@ def check_bleed(
     cancel: CancelToken | None = None,
     *,
     audio: AudioSource | None = None,
+    baseline_seconds: float = 5.0,
+    ready_seconds: float = 4.0,
 ) -> BleedReport:
-    """Record both streams for a few seconds (RAM only) and compare mic against loopback."""
+    """A/B test, RAM only. Phase 1: nothing playing (mic baseline). Phase 2: remote audio playing.
+    If the mic gets louder in phase 2 while you stay silent, it is hearing the headphones."""
     audio = audio or build_audio(cfg)
-    chunks: dict[str, list[tuple[float, bytes]]] = {"remote": [], "you": []}
+    phases = [
+        ("baseline", baseline_seconds, "PHASE 1/2: pause all audio and stay silent"),
+        ("ready", ready_seconds, "Now start speech playing in your headphones (a video), at call volume"),
+        ("play", seconds, "PHASE 2/2: keep it playing and stay silent"),
+    ]
+    recorded: dict[str, dict[str, list[tuple[float, bytes]]]] = {
+        "baseline": {"remote": [], "you": []}, "play": {"remote": [], "you": []}}
     audio.start()
     try:
         t0 = time.monotonic()
-        while (elapsed := time.monotonic() - t0) < seconds:
-            if cancel:
-                cancel.check()
-            if on_progress:
-                on_progress(Progress("bleed", int(elapsed), int(seconds)))
-            chunk = audio.read(timeout=0.2)
-            if chunk is not None:
-                chunks[chunk.stream].append((chunk.t_start, chunk.pcm))
+        for name, duration, message in phases:
+            phase_start = time.monotonic()
+            offset = phase_start - t0
+            while (elapsed := time.monotonic() - phase_start) < duration:
+                if cancel:
+                    cancel.check()
+                if on_progress:
+                    on_progress(Progress("bleed", int(elapsed), int(duration), message))
+                chunk = audio.read(timeout=0.2)
+                if chunk is not None and name in recorded:
+                    recorded[name][chunk.stream].append((chunk.t_start - offset, chunk.pcm))
     finally:
         audio.stop()
-    return analyze_bleed(assemble_timeline(chunks["remote"], seconds), assemble_timeline(chunks["you"], seconds))
+    play, base = recorded["play"], recorded["baseline"]
+    return analyze_bleed(
+        assemble_timeline(play["remote"], seconds),
+        assemble_timeline(play["you"], seconds),
+        assemble_timeline(base["you"], baseline_seconds),
+    )

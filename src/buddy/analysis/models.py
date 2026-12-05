@@ -68,11 +68,18 @@ class ChunkResult(BaseModel):
     def _items(cls, v: Any) -> list[dict]:
         return _clean_items(v)
 
-    @model_validator(mode="after")
-    def _not_empty(self) -> "ChunkResult":
-        if not (self.summary or self.takeaways or self.action_items or self.open_questions_or_risks):
-            raise ValueError("result is empty")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _looks_like_notes(cls, data: Any) -> Any:
+        """Empty lists are a valid answer (a recap with nothing new); an object with none of our keys is junk."""
+        keys = ("summary", "takeaways", "action_items", "open_questions_or_risks")
+        if not isinstance(data, dict) or not any(k in data for k in keys):
+            raise ValueError("none of the expected keys are present")
+        return data
+
+    @property
+    def is_empty(self) -> bool:
+        return not (self.summary or self.takeaways or self.action_items or self.open_questions_or_risks)
 
 
 class ReduceResult(BaseModel):
@@ -82,13 +89,14 @@ class ReduceResult(BaseModel):
 
     executive_summary: str
     key_takeaways: list[str] = Field(default_factory=list)
+    open_questions_or_risks: list[str] = Field(default_factory=list)
 
     @field_validator("executive_summary", mode="before")
     @classmethod
     def _summary(cls, v: Any) -> str:
         return "" if v is None else str(v).strip()
 
-    @field_validator("key_takeaways", mode="before")
+    @field_validator("key_takeaways", "open_questions_or_risks", mode="before")
     @classmethod
     def _takeaways(cls, v: Any) -> list[str]:
         return _str_list(v)

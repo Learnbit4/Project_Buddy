@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from buddy.analysis.cleaner import clean_session
+from buddy.analysis.echo import drop_echo, echo_warning
 from buddy.analysis.map_reduce import analyze
 from buddy.core.cancel import CancelToken
 from buddy.core.config import Settings
@@ -32,13 +33,16 @@ def summarize_session(
     on_progress: ProgressCallback | None = None,
     cancel: CancelToken | None = None,
     include_transcript: bool = False,
+    keep_status_on_failure: bool = False,
 ) -> SummaryRun:
     """Clean -> analyze -> render -> store. Shared by documents now and meetings later.
 
-    The session must already exist in `store` (meta.json says "running")."""
+    The session must already exist in `store`. With keep_status_on_failure (re-analysis of a saved
+    meeting) a failed analysis records `analysis_error` and leaves the transcript's status alone."""
     sid = session.session_id
     try:
-        cleaned = clean_session(session)
+        deduped, echo = drop_echo(session)  # before merging turns: finer segments match better
+        cleaned = clean_session(deduped)
         result = analyze(
             cleaned,
             llm,
@@ -47,23 +51,26 @@ def summarize_session(
             on_progress=on_progress,
             cancel=cancel,
         )
+        if (note := echo_warning(echo)) is not None:
+            result = result.model_copy(update={"warnings": [note, *result.warnings]})
         if cancel:
             cancel.check()
         if on_progress:
             on_progress(Progress("export", 0, 1))
         store.save_result(sid, result)  # saved first: a render bug must not cost the LLM work
-        pdf = render_report(cleaned, result, include_transcript=include_transcript)
+        pdf = render_report(cleaned, result, include_transcript=include_transcript, model=cfg.llm_model)
         path = store.save_report(sid, pdf)
-        store.update_meta(sid, status="done")
+        store.update_meta(sid, status="done", error=None, analysis_error=None)
         if on_progress:
             on_progress(Progress("export", 1, 1))
         return SummaryRun(sid, result, path)
     except Cancelled:
-        store.update_meta(sid, status="cancelled")
+        if not keep_status_on_failure:
+            store.update_meta(sid, status="cancelled")
         raise
-    except BuddyError as exc:
-        store.update_meta(sid, status="failed", error=str(exc))
-        raise
-    except Exception as exc:  # noqa: BLE001 - record unexpected failures, then let them surface
-        store.update_meta(sid, status="failed", error=repr(exc))
+    except Exception as exc:  # noqa: BLE001 - record any failure, then let it surface
+        if keep_status_on_failure:
+            store.update_meta(sid, analysis_error=str(exc) if isinstance(exc, BuddyError) else repr(exc))
+        else:
+            store.update_meta(sid, status="failed", error=str(exc) if isinstance(exc, BuddyError) else repr(exc))
         raise

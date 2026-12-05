@@ -18,3 +18,4 @@ class AnalysisResult(BaseModel):
     action_items: list[ActionItem] = Field(default_factory=list)
     open_questions_or_risks: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)  # degraded chunks, skipped chunks, fallbacks
+    chunks: int = 0  # how many chunks the text was split into (1 = single pass)

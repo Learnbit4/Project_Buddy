@@ -23,7 +23,9 @@ def _when(iso: str) -> str:
         return iso
 
 
-def render_report(session: Session, result: AnalysisResult, *, include_transcript: bool = False) -> bytes:
+def render_report(
+    session: Session, result: AnalysisResult, *, include_transcript: bool = False, model: str | None = None
+) -> bytes:
     """Summary, takeaways, action items table, open questions, optional transcript appendix."""
     try:
         from fpdf import FPDF
@@ -77,7 +79,10 @@ def render_report(session: Session, result: AnalysisResult, *, include_transcrip
     pdf.set_text_color(110)
     n_seg = len(session.segments)
     plural = "" if n_seg == 1 else "s"
-    pdf.cell(0, 6, f"{kind}  ·  {_when(session.created_at)}  ·  {n_seg} segment{plural}",
+    how = ""
+    if result.chunks:
+        how = f"  ·  analyzed in {result.chunks} chunk{'' if result.chunks == 1 else 's'}" + (f" with {model}" if model else "")
+    pdf.cell(0, 6, f"{kind}  ·  {_when(session.created_at)}  ·  {n_seg} segment{plural}{how}",
              new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
     if result.warnings:

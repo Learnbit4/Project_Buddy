@@ -31,3 +31,11 @@ def test_settings_env(monkeypatch):
 def test_unimplemented_stt_provider():
     with pytest.raises(ConfigError):
         build_stt(Settings(_env_file=None, stt_provider="groq"))
+
+
+def test_llm_timeout_defaults_differ_for_local_and_cloud():
+    from buddy.adapters.llm.openai_compat import OpenAICompatLLM
+
+    assert OpenAICompatLLM("http://localhost:11434/v1", "k", "m")._client.timeout == 1800.0
+    assert OpenAICompatLLM("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "m")._client.timeout == 120.0
+    assert OpenAICompatLLM("https://x.example/v1", "k", "m", timeout_s=30)._client.timeout == 30

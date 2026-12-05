@@ -29,16 +29,53 @@ def _norm(text: str) -> str:
     return " ".join(re.sub(r"[^\w\s]", " ", text.lower()).split())
 
 
-def _richness(item: ActionItem) -> tuple:
-    return (bool(item.quote), bool(item.owner), bool(item.deadline_or_context), len(item.task))
+_STOP = frozenset(
+    "the a an to of for on by at in and or with about before after into from that this it its is be will would "
+    "should can could please also then we you i they he she them us our your their my me up out as are was".split()
+)
+
+
+def _stem(w: str) -> str:
+    """Crude stemmer: send/sends/sending and update/updated/updating compare equal."""
+    for suffix in ("ing", "ed", "s"):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            w = w[: -len(suffix)]
+            break
+    return w[:-1] if w.endswith("e") and len(w) > 3 else w
+
+
+def _tokens(text: str | None) -> frozenset[str]:
+    return frozenset(_stem(w) for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) > 1 and w not in _STOP)
+
+
+content_tokens = _tokens  # public: stemmed content words (no stopwords)
+
+
+def _task_tokens(item: ActionItem) -> frozenset[str]:
+    """Task words minus the item's own deadline words: 'books the venue by the fifteenth' == 'book the venue'."""
+    return _tokens(item.task) - _tokens(item.deadline_or_context)
 
 
 def _same_person(a: str | None, b: str | None) -> bool:
     return not a or not b or _norm(a) == _norm(b)
 
 
+def _is_duplicate(a: ActionItem, b: ActionItem, threshold: float) -> bool:
+    if not _same_person(a.owner, b.owner):
+        return False  # same words, different people: both stay
+    if fuzz.token_sort_ratio(_norm(a.task), _norm(b.task)) >= threshold:
+        return True
+    ta, tb = _task_tokens(a), _task_tokens(b)
+    if min(len(ta), len(tb)) < 2:
+        return False
+    # Overlap coefficient: a short task contained in a longer one is the same task (recaps, restatements).
+    # 0.75 keeps "send the report to Alice" and "...to Bob" apart.
+    return len(ta & tb) / min(len(ta), len(tb)) >= 0.75
+
+
 def _combine(a: ActionItem, b: ActionItem) -> ActionItem:
-    keep, other = (a, b) if _richness(a) >= _richness(b) else (b, a)
+    """Keep the earliest mention (the original commitment); fill its gaps from the other."""
+    keep, other = (a, b) if timestamp_key(a.timestamp) <= timestamp_key(b.timestamp) else (b, a)
     update: dict = {}
     if not keep.owner and other.owner:
         update["owner"] = other.owner
@@ -50,18 +87,36 @@ def _combine(a: ActionItem, b: ActionItem) -> ActionItem:
     return keep.model_copy(update=update) if update else keep
 
 
+def _drop_covered_compounds(items: list[ActionItem]) -> list[ActionItem]:
+    """'update the budget and email the client' is redundant when both halves are tasks of their own."""
+    out: list[ActionItem] = []
+    for i, item in enumerate(items):
+        parts = [_tokens(p) for p in re.split(r"\s+and\s+", item.task, flags=re.IGNORECASE)]
+        covered = len(parts) >= 2 and all(
+            len(part) >= 2
+            and any(len(part & _task_tokens(o)) / len(part) >= 0.75 for j, o in enumerate(items) if j != i)
+            for part in parts
+        )
+        if not covered:
+            out.append(item)
+    return out
+
+
+def sort_by_timestamp(items: list[ActionItem]) -> list[ActionItem]:
+    return sorted(items, key=lambda it: timestamp_key(it.timestamp))  # stable: ties keep their order
+
+
 def merge_action_items(items: list[ActionItem], threshold: float = 85.0) -> list[ActionItem]:
-    """Dedupe near-identical tasks (chunk overlap, repeated mentions), then sort by timestamp."""
+    """Collapse the same task mentioned twice (chunk overlap, recaps). Order is not final: sort after verify."""
     kept: list[ActionItem] = []
     for item in items:
-        task = _norm(item.task)
         for i, existing in enumerate(kept):
-            if _same_person(item.owner, existing.owner) and fuzz.token_sort_ratio(task, _norm(existing.task)) >= threshold:
+            if _is_duplicate(item, existing, threshold):
                 kept[i] = _combine(existing, item)
                 break
         else:
             kept.append(item)
-    return sorted(kept, key=lambda it: timestamp_key(it.timestamp))  # stable: ties keep chunk order
+    return _drop_covered_compounds(kept)
 
 
 def merge_strings(texts: list[str], threshold: float = 85.0) -> list[str]:
