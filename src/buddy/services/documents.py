@@ -20,6 +20,7 @@ def analyze_document(
     cfg: Settings | None = None,
     llm: LLMClient | None = None,
     include_transcript: bool = False,
+    source_label: str | None = None,
 ) -> SummaryRun:
     """Document -> Session -> analysis -> report.pdf under data/sessions/<id>/."""
     cfg = cfg or load_settings()
@@ -32,7 +33,7 @@ def analyze_document(
 
     llm = llm or build_llm(cfg)
     store = SessionStore(cfg.data_dir)
-    store.create(session, source_path=str(path.resolve()))
+    store.create(session, source_path=source_label or str(path.resolve()))
     try:
         return summarize_session(
             session,

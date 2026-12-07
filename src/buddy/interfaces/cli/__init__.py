@@ -16,29 +16,14 @@ from buddy.core.events import Failed, Progress, SegmentAdded
 from buddy.services.audio_check import check_bleed, list_devices
 from buddy.services.documents import analyze_document
 from buddy.services.meeting import MeetingSession, format_timestamp
+from buddy.services.notices import analysis_privacy_notice, recording_consent
 from buddy.services.sessions import analyze_session, list_sessions
 
 _STAGE_NAMES = {"ingest": "Reading", "map": "Analyzing", "reduce": "Summarizing",
                 "verify": "Verifying", "export": "Writing PDF", "bleed": "Recording test"}
 
-CONSENT_LOCAL = (
-    "Before you start: everyone on the call must know it is being recorded and transcribed.\n"
-    "Kenya's Data Protection Act applies to personal data in the recording. Audio stays in RAM and is never saved;\n"
-    "the transcript is saved locally and only leaves this laptop if you later analyze it with a cloud model."
-)
-CONSENT_CLOUD = (
-    "Before you start: everyone on the call must know it is being recorded and transcribed.\n"
-    "Kenya's Data Protection Act applies to personal data in the recording.\n"
-    "CLOUD TRANSCRIPTION IS ON: the call audio is sent to {host} to be transcribed. Buddy never saves audio to disk,\n"
-    "but the provider receives it. The transcript is saved locally; analysis later sends its text to your LLM provider."
-)
-
-
 def consent_text() -> str:
-    cfg = load_settings()
-    if cfg.stt_provider == "local":
-        return CONSENT_LOCAL
-    return CONSENT_CLOUD.format(host=urlparse(cfg.stt_base_url).hostname or cfg.stt_provider)
+    return recording_consent(load_settings())
 
 
 class _Line:
@@ -76,14 +61,10 @@ def _install_sigint(token: CancelToken, line: _Line, message: str) -> None:
 
 
 def _cloud_notice() -> None:
-    """Analysis sends text to the configured LLM. Say so when that is not this laptop, and say what Google's terms mean."""
-    host = urlparse(load_settings().llm_base_url).hostname or ""
-    if host in ("localhost", "127.0.0.1", "::1"):
-        return
-    print(f"Note: the text is sent to {host} for analysis.")
-    if host.endswith("googleapis.com"):
-        print("      On Google's free tier, Google may use this text and have humans review it "
-              "(ai.google.dev/gemini-api/terms). Do not analyze confidential meetings on a free-tier key.")
+    """Analysis sends text to the configured LLM. Say so when that is not this laptop."""
+    lines = analysis_privacy_notice(load_settings())
+    for i, line in enumerate(lines):
+        print(f"Note: {line}" if i == 0 else f"      {line}")
 
 
 def _run_job(job, out: Path | None) -> int:
@@ -141,6 +122,16 @@ def _run_file(path: Path, out: Path | None, appendix: bool) -> int:
 def _run_analyze(ref: str, out: Path | None, appendix: bool) -> int:
     _cloud_notice()
     return _run_job(lambda show, tok: analyze_session(ref, show, tok, include_transcript=appendix), out)
+
+
+def _run_serve(port: int, open_browser: bool) -> int:
+    from buddy.interfaces.web import serve  # lazy: FastAPI is an optional extra
+
+    try:
+        serve(load_settings(), port, open_browser)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    return 0
 
 
 def _run_sessions() -> int:
@@ -285,6 +276,8 @@ def _dispatch(args) -> int:
         return _run_list_devices()
     if args.check_bleed:
         return _run_check_bleed(args.seconds)
+    if args.serve:
+        return _run_serve(args.port, not args.no_browser)
     if args.sessions:
         return _run_sessions()
     if args.analyze:
@@ -302,12 +295,15 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--list-devices", action="store_true", help="List audio devices")
     group.add_argument("--check-bleed", action="store_true", help="Test whether the mic hears your headphones")
     group.add_argument("--sessions", action="store_true", help="List saved sessions")
+    group.add_argument("--serve", action="store_true", help="Open the local dashboard in your browser")
     group.add_argument("--analyze", metavar="ID", help="Analyze a saved meeting: an id, an id prefix or 'latest'")
     parser.add_argument("--out", type=Path, help="Also copy the PDF report to this path (with --file or --analyze)")
     parser.add_argument("--appendix", action="store_true", help="Include the source text in the PDF (with --file)")
     parser.add_argument("--no-appendix", action="store_true", help="Leave the transcript out of the PDF (with --analyze)")
     parser.add_argument("--analyze-after", action="store_true", help="Analyze the meeting when --listen stops")
     parser.add_argument("--title", help="Meeting title (with --listen)")
+    parser.add_argument("--port", type=int, default=8765, help="Port for --serve (default 8765)")
+    parser.add_argument("--no-browser", action="store_true", help="With --serve: print the URL, do not open it")
     parser.add_argument("--yes", action="store_true", help="Skip the Enter prompt after the consent reminder")
     parser.add_argument("--seconds", type=float, default=8.0, help="Length of --check-bleed (default 8)")
     args = parser.parse_args(argv)
@@ -315,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")  # transcripts contain any Unicode; legacy consoles do not
 
-    if not any((args.file, args.list_devices, args.check_bleed, args.sessions, args.analyze, args.listen)):
+    if not any((args.file, args.list_devices, args.check_bleed, args.sessions, args.serve, args.analyze, args.listen)):
         parser.print_help()
         return 2
     try:

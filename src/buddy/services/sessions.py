@@ -60,3 +60,20 @@ def analyze_session(
                                  include_transcript=include_transcript, keep_status_on_failure=True)
     finally:
         llm.unload()
+
+
+def confirm_phrase(meta: dict) -> str:
+    """What the person must type to delete a session: its title (or the id start if it has none)."""
+    return (meta.get("title") or "").strip() or str(meta["session_id"])[:8]
+
+
+def delete_session(cfg: Settings, session_id: str, confirm: str) -> str:
+    """Permanently delete one session folder (transcript, analysis, report). Needs the exact id and title."""
+    store = SessionStore(cfg.data_dir)
+    sid = resolve_session_id(store, session_id)
+    if sid != session_id:
+        raise AnalysisError("Use the full session id to delete a session.")
+    if (confirm or "").strip() != confirm_phrase(store.read_meta(sid)):
+        raise AnalysisError("The confirmation text does not match the session title. Nothing was deleted.")
+    store.delete_session(sid)
+    return sid

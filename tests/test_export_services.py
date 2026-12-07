@@ -144,3 +144,10 @@ def test_cli_shows_elapsed_seconds_during_a_slow_step(tmp_path, capsys):
     assert cli._run_job(job, None) == 0
     out = capsys.readouterr().out
     assert "Analyzing 1/4" in out and "(1s)" in out and "(2s)" in out
+
+
+def test_cli_reports_a_bad_env_value_as_a_message(monkeypatch, capsys):
+    monkeypatch.setenv("BUDDY_LOOPBACK_DEVICE_ID", "speakers")
+    assert cli.main(["--sessions"]) == 1
+    err = capsys.readouterr().err
+    assert "BUDDY_LOOPBACK_DEVICE_ID" in err and "Traceback" not in err

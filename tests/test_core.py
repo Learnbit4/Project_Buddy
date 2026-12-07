@@ -39,3 +39,28 @@ def test_llm_timeout_defaults_differ_for_local_and_cloud():
     assert OpenAICompatLLM("http://localhost:11434/v1", "k", "m")._client.timeout == 1800.0
     assert OpenAICompatLLM("https://generativelanguage.googleapis.com/v1beta/openai/", "k", "m")._client.timeout == 120.0
     assert OpenAICompatLLM("https://x.example/v1", "k", "m", timeout_s=30)._client.timeout == 30
+
+
+def test_device_ids_accept_numbers_blanks_and_a_pasted_list_devices_line():
+    from buddy.core.config import Settings
+
+    c = Settings(_env_file=None, loopback_device_id="10* Speakers (2- High Definition Audio Device) [Loopback]  [2 ch, 48000 Hz]",
+                 mic_device_id="9")
+    assert (c.loopback_device_id, c.mic_device_id) == (10, 9)
+    assert Settings(_env_file=None, mic_device_id="  ").mic_device_id is None
+    assert Settings(_env_file=None, mic_device_id=7).mic_device_id == 7
+
+
+def test_bad_env_value_is_a_config_error_naming_the_variable_not_a_traceback(monkeypatch):
+    import pytest
+
+    from buddy.core.config import load_settings
+    from buddy.core.errors import ConfigError
+
+    monkeypatch.setenv("BUDDY_MIC_DEVICE_ID", "the microphone")
+    with pytest.raises(ConfigError, match="BUDDY_MIC_DEVICE_ID"):
+        load_settings(_env_file=None)
+    monkeypatch.delenv("BUDDY_MIC_DEVICE_ID")
+    monkeypatch.setenv("BUDDY_STT_PROVIDER", "nonsense")
+    with pytest.raises(ConfigError, match="BUDDY_STT_PROVIDER"):
+        load_settings(_env_file=None)

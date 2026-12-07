@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,6 +108,34 @@ class SessionStore:
         return Session(session_id=meta["session_id"], source_type=meta["source_type"], title=meta["title"],
                        created_at=meta["created_at"], segments=segments)
 
+    @staticmethod
+    def _count_items(path: Path) -> int | None:
+        try:
+            return len(json.loads(path.read_text(encoding="utf-8")).get("action_items", []))
+        except (OSError, ValueError):
+            return None
+
+    def delete_session(self, session_id: str) -> None:
+        """Remove one session folder. Refuses symlinks and anything not directly inside the sessions folder."""
+        d = self.session_dir(session_id)
+        if d.is_symlink() or not d.is_dir():
+            raise AnalysisError(f"Session {session_id} not found.")
+        resolved = d.resolve()
+        if resolved.parent != self._root.resolve() or resolved.name != session_id:
+            raise AnalysisError("Refusing to delete outside the sessions folder.")
+        shutil.rmtree(resolved)
+
+    def read_result(self, session_id: str) -> AnalysisResult | None:
+        path = self.session_dir(session_id) / "result.json"
+        try:
+            return AnalysisResult.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def report_path(self, session_id: str) -> Path | None:
+        path = self.session_dir(session_id) / "report.pdf"
+        return path if path.is_file() else None
+
     def list_meta(self) -> list[dict]:
         """All sessions, newest first. Unreadable folders are skipped."""
         metas: list[dict] = []
@@ -115,6 +144,7 @@ class SessionStore:
                 try:
                     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
                     meta["has_report"] = (d / "report.pdf").exists()
+                    meta["action_items"] = self._count_items(d / "result.json")
                     metas.append(meta)
                 except (OSError, ValueError):
                     continue
