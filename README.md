@@ -41,13 +41,13 @@ Analysis of a live transcript comes in the next step.
 python -m buddy --serve
 ```
 Opens your browser at `http://127.0.0.1:8765/?token=...`. It lists saved sessions, shows reports and transcripts, and
-runs or re-runs an analysis with a progress bar and a Cancel button. Only this laptop can reach it (bound to
+runs or re-runs an analysis with a progress bar and a Cancel button, (bound to
 127.0.0.1, secret token, Host check). From the dashboard you can also **upload a document** (PDF, Word, Markdown or text, up to 25 MB) for analysis, and
 **delete** a session (you must type its title; this removes only that session's folder).
 The **Record** page starts and stops a meeting from the browser (consent checkbox required, live transcript, level meters,
 optional analyze-on-stop). Closing the server mid-recording finishes and saves the recording first.
 The token changes every time you start it.
-Analysis sends text to your LLM provider; the page says where, and warns about Google's free tier.
+Analysis sends text to your LLM provider; the page says where.
 
 ## Benchmark
 ```
