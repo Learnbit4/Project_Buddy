@@ -1,6 +1,5 @@
 # Project Buddy
-
-Local-first notes and meeting analyzer. Requires Python 3.10+ (Windows 11 target).
+Notes and meeting analyzer. Requires Python 3.10+ (Windows 11 target).
 
 ## Setup
 ```
